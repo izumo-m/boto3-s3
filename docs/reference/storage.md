@@ -1074,7 +1074,8 @@ s3transfer's own download lane has — so:
 - a concurrent reader sees either the whole old file or the whole new one;
 - a **symlink** at the final path component is replaced, never followed into its
   target;
-- an existing **regular** destination's permission bits are carried onto the
+- an existing **regular** destination's permission bits (not setuid, setgid or
+  sticky) are carried onto the
   replacement, since the swap lands a new inode — this lane's own addition, not
   something s3transfer does; a destination that did not exist gets the bits a
   plain `open(…, "wb")` would give it (the temp file is created with mode

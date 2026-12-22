@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - `presign` calls that overlap on one client no longer sign each other's URLs with the wrong expiry.
+- `S3Storage.get_file` no longer carries the setuid, setgid and sticky bits of the file it replaces over to the new one, nor lets other users of the directory read a private file's new contents or redirect the mode change to another file.
 
 ## [0.14.0] - 2026-11-10
 

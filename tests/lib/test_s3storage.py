@@ -1572,6 +1572,91 @@ class TestGetFile:
         assert stat.S_IMODE(dest.stat().st_mode) == 0o640
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    def test_special_bits_are_not_carried_onto_the_replacement(self, tmp_path: Path) -> None:
+        # The replacement belongs to whoever runs the download: root replacing
+        # a user's setuid file must not produce a setuid-root one. The body is
+        # empty because a write by anyone but root clears setuid and setgid.
+        dest = tmp_path / "tool"
+        dest.write_bytes(b"old")
+        dest.chmod(0o7755)
+        if stat.S_IMODE(dest.stat().st_mode) != 0o7755:
+            pytest.skip("the special bits cannot be set here")
+        client, _calls = make_recording_client([_get_response(b"")])
+        S3Storage("s3://bucket/tool", client=client).get_file(dest)
+        assert dest.read_bytes() == b""
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o755
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    @pytest.mark.parametrize("cleanup", [False, True], ids=["mode-copy", "cleanup"])
+    def test_a_link_swapped_in_for_the_temp_file_is_not_followed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup: bool
+    ) -> None:
+        # Another user of the directory replaces the temp file with a link to a
+        # file of the caller's, before the mode is copied; in the second case
+        # the download then fails and so does deleting the temp file.
+        victim = tmp_path / "victim"
+        victim.write_bytes(b"private")
+        victim.chmod(0o400)
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        dest = shared / "state.json"
+        dest.write_bytes(b"old")
+        dest.chmod(0o666)
+        real_open, real_unlink = os.open, os.unlink
+        swapped: list[str] = []
+
+        def open_then_swap(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL and os.path.dirname(path) == str(shared):
+                real_unlink(path)
+                os.symlink(victim, path)
+                swapped.append(path)
+            return fd
+
+        def refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise PermissionError(1, "Operation not permitted")
+
+        client, _calls = make_recording_client([_get_response(b"new")])
+        storage = S3Storage("s3://bucket/state.json", client=client)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", open_then_swap)
+            if cleanup:
+                patch.setattr(os, "replace", refuse)
+                patch.setattr(os, "unlink", refuse)
+                with pytest.raises(AccessDeniedError):
+                    storage.get_file(dest)
+            else:
+                storage.get_file(dest)
+        assert swapped
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o400
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    def test_the_temp_file_is_never_wider_than_a_private_destination(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Whoever opens the temp file before it takes the destination's bits
+        # keeps reading it, so it has to be private from its creation.
+        dest = tmp_path / "secret"
+        dest.write_bytes(b"old")
+        dest.chmod(0o600)
+        real_open = os.open
+        created: list[int] = []
+
+        def record_mode(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL and os.path.dirname(path) == str(tmp_path):
+                created.append(stat.S_IMODE(os.fstat(fd).st_mode))
+            return fd
+
+        client, _calls = make_recording_client([_get_response(b"new")])
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", record_mode)
+            S3Storage("s3://bucket/secret", client=client).get_file(dest)
+        assert created == [0o600]
+        assert dest.read_bytes() == b"new"
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
     def test_a_new_destination_takes_the_bits_a_plain_write_would(self, tmp_path: Path) -> None:
         # Nothing to preserve, so the umask decides - the temp file's own 0600
         # must not leak into the destination as a side effect of the mechanism.
@@ -1662,6 +1747,7 @@ class TestGetFile:
                 raise PermissionError(13, "Access is denied", path)
             real_unlink(path)
 
+        monkeypatch.setattr("boto3_s3.s3storage._WINDOWS", True)
         monkeypatch.setattr(os, "replace", refuse_replace)
         monkeypatch.setattr(os, "unlink", windows_unlink)
         client, _calls = make_recording_client([_get_response(b"new")])
