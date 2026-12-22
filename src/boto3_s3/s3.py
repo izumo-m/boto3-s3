@@ -2647,11 +2647,13 @@ class S3:
         operation = "GetObject" if method == "get_object" else "PutObject"
         try:
             with _single_request("presign", bucket=storage.bucket, key=storage.key):
-                with _sigv4_presign(client, operation, expires_in), _regional_presign(client):
+                params = {"Bucket": storage.bucket, "Key": storage.key}
+                with (
+                    _sigv4_presign(client, operation, params, expires_in),
+                    _regional_presign(client),
+                ):
                     return client.generate_presigned_url(
-                        method,
-                        Params={"Bucket": storage.bucket, "Key": storage.key},
-                        ExpiresIn=expires_in,
+                        method, Params=params, ExpiresIn=expires_in
                     )
         except AssertionError as exc:
             if expires_in > 0:
@@ -2741,7 +2743,9 @@ _SIGV4_PRESIGN_MARK = "boto3_s3_sigv4_presign"
 
 
 @contextmanager
-def _sigv4_presign(client: Any, operation: str, expires_in: int) -> Generator[None, None, None]:
+def _sigv4_presign(
+    client: Any, operation: str, own_params: dict[str, Any], expires_in: int
+) -> Generator[None, None, None]:
     """Sign one presign with SigV4 the way aws-cli does, for the duration of the call.
 
     aws-cli's bundled botocore presigns with its pure-Python SigV4 query
@@ -2769,11 +2773,21 @@ def _sigv4_presign(client: Any, operation: str, expires_in: int) -> Generator[No
     chose it - an unsigned client stays unsigned (it carries no mark), and
     the ``s3express`` / SigV4a schemes keep their own signers. SigV2
     configured explicitly is out of scope (design/overview.md section 2).
-    Both handlers are unregistered in a ``finally``: no client is built and
+    The handlers are unregistered in a ``finally``: no client is built and
     the client's configuration is untouched. ``client._request_signer``'s
     credentials are a private attribute, read as botocore's own signer reads
     them. A client that does not expose botocore's event seam (a stand-in
     implementing only ``generate_presigned_url``) signs however it chooses.
+
+    While registered, the handlers see every presign made on the client - on
+    another thread, or nested in this one by a caller's own handler - and the
+    events do not carry the expiry to sign with. So they answer only the
+    request built from ``own_params``, the very dict handed to
+    ``generate_presigned_url``: a ``provide-client-params.s3.<operation>``
+    handler, which is given both, notes that request's context, and the mark
+    ties the signing to it.
+    A handler left on the client (an interrupt in the middle of registering,
+    or botocore's handler cache under concurrent use) then answers nothing.
     """
     events = getattr(getattr(client, "meta", None), "events", None)
     if events is None or not hasattr(events, "register_last"):
@@ -2783,10 +2797,17 @@ def _sigv4_presign(client: Any, operation: str, expires_in: int) -> Generator[No
     from botocore.auth import S3SigV4QueryAuth
     from botocore.exceptions import NoRegionError
 
+    own: dict[str, Any] | None = None
+
+    def _note(params: Any, context: dict[str, Any], **_kwargs: Any) -> None:
+        nonlocal own
+        if own is None and params is own_params:
+            own = context
+
     def _choose(signature_version: Any, context: dict[str, Any], **_kwargs: Any) -> Any:
-        if signature_version not in ("v4-query", "s3v4-query"):
+        if context is not own or signature_version not in ("v4-query", "s3v4-query"):
             return None
-        context[_SIGV4_PRESIGN_MARK] = True
+        context[_SIGV4_PRESIGN_MARK] = own_params
         return UNSIGNED
 
     def _sign(
@@ -2796,8 +2817,9 @@ def _sigv4_presign(client: Any, operation: str, expires_in: int) -> Generator[No
         request_signer: Any,
         **_kwargs: Any,
     ) -> None:
-        if not request.context.pop(_SIGV4_PRESIGN_MARK, False):
+        if request.context.get(_SIGV4_PRESIGN_MARK) is not own_params:
             return
+        del request.context[_SIGV4_PRESIGN_MARK]
         if region_name is None:
             # botocore's own signer refuses a region-less client the same way.
             raise NoRegionError()
@@ -2812,13 +2834,16 @@ def _sigv4_presign(client: Any, operation: str, expires_in: int) -> Generator[No
             expires=expires_in,
         ).add_auth(request)
 
+    params_event = f"provide-client-params.s3.{operation}"
     choose_event = f"choose-signer.s3.{operation}"
     sign_event = f"before-sign.s3.{operation}"
+    events.register_first(params_event, _note)
     events.register(choose_event, _choose)
     events.register_last(sign_event, _sign)
     try:
         yield
     finally:
+        events.unregister(params_event, _note)
         events.unregister(choose_event, _choose)
         events.unregister(sign_event, _sign)
 
