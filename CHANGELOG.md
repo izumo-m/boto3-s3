@@ -5,6 +5,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-23
+
+- `presign` calls that overlap on one client no longer sign each other's URLs with the wrong expiry.
+- `S3Storage.get_file` no longer carries the setuid, setgid and sticky bits of the file it replaces over to the new one, nor lets other users of the directory read a private file's new contents or redirect the mode change to another file.
+
 ## [0.14.0] - 2026-11-10
 
 - `LocalStorage(skip_unreadable=False)` lists unreadable files instead of skipping them, so each fails or is compared on its own (`LocalFileGenerator.should_ignore_entry` now takes `options`); `EtagComparison` and `ChecksumComparison` take a local file they cannot read as differing instead of stopping the `sync`.
@@ -136,7 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release.
 
-[Unreleased]: https://github.com/izumo-m/boto3-s3/compare/boto3-s3-v0.14.0...HEAD
+[Unreleased]: https://github.com/izumo-m/boto3-s3/compare/boto3-s3-v0.14.1...HEAD
+[0.14.1]: https://github.com/izumo-m/boto3-s3/compare/boto3-s3-v0.14.0...boto3-s3-v0.14.1
 [0.14.0]: https://github.com/izumo-m/boto3-s3/compare/boto3-s3-v0.13.0...boto3-s3-v0.14.0
 [0.13.0]: https://github.com/izumo-m/boto3-s3/compare/boto3-s3-v0.12.0...boto3-s3-v0.13.0
 [0.12.0]: https://github.com/izumo-m/boto3-s3/compare/boto3-s3-v0.11.1...boto3-s3-v0.12.0

@@ -423,10 +423,13 @@ _TEMP_NAME_ATTEMPTS = 100
 # A file that must not exist yet, in binary mode where the platform has a text
 # mode to distinguish (Windows), as tempfile's own opener does. The 0o666 the
 # create takes is what a plain ``open(..., "wb")`` passes, so the process umask
-# decides the bits of a *new* destination; an existing regular destination's
-# bits are copied over them instead (``_preserve_destination_mode``).
+# decides the bits of a *new* destination. A temp file that will take the bits
+# of the file it replaces (``_replaced_file_mode``) is created private instead:
+# whoever opened it while it was still wider could read all that is written.
 _TEMP_OPEN_FLAGS: int = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
 _TEMP_OPEN_MODE = 0o666
+_TEMP_PRIVATE_MODE = 0o600
+_WINDOWS: bool = os.name == "nt"
 
 
 def _download_temp_name(base: str, suffix: str) -> str:
@@ -451,7 +454,7 @@ def _download_temp_name(base: str, suffix: str) -> str:
     return base + suffix
 
 
-def _create_download_temp(path: str) -> tuple[int, str]:
+def _create_download_temp(path: str, open_mode: int) -> tuple[int, str]:
     """Create the sibling temp file a download finishes into; return ``(fd, temp_path)``.
 
     The name is a fresh random one that no other process holds (``O_EXCL``), so
@@ -466,7 +469,7 @@ def _create_download_temp(path: str) -> tuple[int, str]:
         suffix = f".{secrets.token_hex(_TEMP_SUFFIX_BYTES)}"
         candidate = os.path.join(directory, _download_temp_name(base, suffix))
         try:
-            return os.open(candidate, _TEMP_OPEN_FLAGS, _TEMP_OPEN_MODE), candidate
+            return os.open(candidate, _TEMP_OPEN_FLAGS, open_mode), candidate
         except FileExistsError:
             continue
     raise FileExistsError(
@@ -474,24 +477,25 @@ def _create_download_temp(path: str) -> tuple[int, str]:
     )
 
 
-def _preserve_destination_mode(path: str, temp_path: str) -> None:
-    """Give the temp file the permission bits of an existing regular ``path``.
+def _replaced_file_mode(path: str) -> int | None:
+    """Return the permission bits a download replacing ``path`` keeps, or None.
 
     An atomic replacement lands a *new inode* on the destination path, so
     without this a download would silently re-mode the file it replaced to the
-    bits the temp file happened to be created with. Only a regular file's bits
-    are copied, and the destination is read with ``lstat``: a symlink (replaced,
-    never followed) and a directory contribute nothing, and a destination that
-    does not exist yet keeps the umask-derived bits of a fresh file. A
-    destination that cannot be stat'ed at all is left alone - there is nothing
-    to preserve, and whatever blocks the stat is the ``os.replace``'s to fail on.
+    bits the temp file happened to be created with. Only the read, write and
+    execute bits are kept: the new file belongs to whoever runs the download,
+    so a carried setuid or setgid bit would grant that user's rights instead of
+    the previous owner's. Only a regular file has bits to keep, and the
+    destination is read with ``lstat``: a symlink (replaced, never followed)
+    and a directory give None, as does a destination that does not exist yet.
+    So does one that cannot be stat'ed at all - whatever blocks the stat is the
+    ``os.replace``'s to fail on.
     """
     try:
         existing = os.lstat(path)
     except OSError:
-        return
-    if stat_module.S_ISREG(existing.st_mode):
-        os.chmod(temp_path, stat_module.S_IMODE(existing.st_mode))
+        return None
+    return existing.st_mode & 0o777 if stat_module.S_ISREG(existing.st_mode) else None
 
 
 def refuse_unsupported_resource(path: str) -> None:
@@ -1175,7 +1179,8 @@ class S3Storage(Storage):
         replaced rather than followed into its target. On top of that pair, and
         unlike s3transfer, an existing regular destination's permission bits are
         carried onto the replacement (the swap lands a new inode, so without
-        that the mode would silently become the temp file's). Windows cannot
+        that the mode would silently become the temp file's), setuid, setgid
+        and sticky excepted. Windows cannot
         replace a read-only destination: the call fails with
         ``AccessDeniedError`` and leaves it as it was. Missing parent
         directories are created.
@@ -1322,7 +1327,10 @@ class S3Storage(Storage):
             parent = os.path.dirname(dest)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            fd, temp_path = _create_download_temp(dest)
+            kept_mode = _replaced_file_mode(dest)
+            fd, temp_path = _create_download_temp(
+                dest, _TEMP_OPEN_MODE if kept_mode is None else _TEMP_PRIVATE_MODE
+            )
         except (OSError, ValueError) as exc:
             raise translate_os_error(exc, operation=_GET_FILE_OPERATION, key=dest) from exc
         # The stream takes the descriptor over on a successful fdopen and closes
@@ -1340,13 +1348,22 @@ class S3Storage(Storage):
             except OSError:
                 # Windows refuses to delete a read-only file, and the temp file
                 # took a read-only destination's mode - the very replace that
-                # Windows also refuses. Lift the flag and delete again.
+                # Windows also refuses. Lift the flag and delete again. Only
+                # there: elsewhere the mode never stops a delete, and the
+                # chmod would follow a link swapped in at the name.
+                if not _WINDOWS:
+                    return
                 with suppress(OSError):
                     os.chmod(temp_path, stat_module.S_IREAD | stat_module.S_IWRITE)
                     os.unlink(temp_path)
 
         try:
-            _preserve_destination_mode(dest, temp_path)
+            if kept_mode is not None:
+                # On the open file, not its name: in a directory others can
+                # write, the name may have been swapped for a link to another
+                # file. Windows takes the name, as Python sets no mode through
+                # a descriptor there before 3.13.
+                os.chmod(temp_path if _WINDOWS else fd, kept_mode)
             stream = os.fdopen(fd, "wb")
             stream_owns_fd = True
             with stream:

@@ -238,6 +238,135 @@ class TestPresign:
         assert "X-Amz-Algorithm" in param_keys(via_library)  # SigV4, not downgraded
 
 
+class TestPresignOnASharedClient:
+    """The expiry signed is the call's own, whatever else presigns on the client.
+
+    `S3.presign` signs through handlers it registers on the client for the
+    call, so the presigns that overlap it, on another thread or nested in it,
+    run past them too.
+    Real botocore, no request sent.
+    """
+
+    @staticmethod
+    def _client() -> Any:
+        import boto3
+        from botocore.config import Config
+
+        # Pinned to s3v4 so that botocore's own presign carries X-Amz-Expires.
+        return boto3.session.Session(
+            aws_access_key_id="AKIAIOSFODNN7EXAMPLE",
+            aws_secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        ).client("s3", region_name="us-east-1", config=Config(signature_version="s3v4"))
+
+    @staticmethod
+    def _expiry(url: str) -> str:
+        import urllib.parse
+
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        assert "X-Amz-Signature" in query
+        return query["X-Amz-Expires"][0]
+
+    @pytest.mark.parametrize("through", ["library", "botocore"])
+    def test_an_overlapping_presign_keeps_its_own_expiry(self, through: str) -> None:
+        # The seven-day presign is held inside its call, its handlers on the
+        # client, while a 60-second one is made on this thread: signed by the
+        # other's handlers it would be a seven-day URL.
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        client = self._client()
+        inside, resume = threading.Event(), threading.Event()
+
+        def hold(params: dict[str, Any], **_kwargs: Any) -> None:
+            if params["Key"] == "long":
+                inside.set()
+                assert resume.wait(30)
+
+        client.meta.events.register("provide-client-params.s3.GetObject", hold)
+        with ThreadPoolExecutor(1) as pool:
+            long = pool.submit(
+                S3().presign, S3Storage("s3://b/long", client=client), expires_in=604800
+            )
+            try:
+                assert inside.wait(30)
+                if through == "library":
+                    short = S3().presign(S3Storage("s3://b/short", client=client), expires_in=60)
+                else:
+                    short = client.generate_presigned_url(
+                        "get_object", Params={"Bucket": "b", "Key": "short"}, ExpiresIn=60
+                    )
+            finally:
+                resume.set()
+            assert (self._expiry(short), self._expiry(long.result(30))) == ("60", "604800")
+
+    def test_a_nested_presign_keeps_its_own_expiry(self) -> None:
+        client = self._client()
+        nested: list[str] = []
+
+        def presign_another(params: dict[str, Any], **_kwargs: Any) -> None:
+            if params["Key"] == "long":
+                nested.append(S3().presign(S3Storage("s3://b/short", client=client), expires_in=60))
+
+        client.meta.events.register("provide-client-params.s3.GetObject", presign_another)
+        long = S3().presign(S3Storage("s3://b/long", client=client), expires_in=604800)
+        assert [self._expiry(url) for url in (*nested, long)] == ["60", "604800"]
+
+    def test_a_nested_presign_of_the_same_params_dict_keeps_its_own_expiry(self) -> None:
+        # The dict that identifies the call's request, reused by a handler.
+        client = self._client()
+        nested: list[str] = []
+
+        def presign_again(params: dict[str, Any], **_kwargs: Any) -> None:
+            if not nested:
+                nested.append("")
+                nested[0] = client.generate_presigned_url("get_object", Params=params, ExpiresIn=60)
+
+        client.meta.events.register("provide-client-params.s3.GetObject", presign_again)
+        long = S3().presign(S3Storage("s3://b/k", client=client), expires_in=604800)
+        assert [self._expiry(url) for url in (*nested, long)] == ["60", "604800"]
+
+    def test_a_handler_replacing_the_request_context_leaves_the_url_signed(self) -> None:
+        client = self._client()
+
+        def replace_context(request: Any, **_kwargs: Any) -> None:
+            request.context = dict(request.context)
+
+        client.meta.events.register("before-sign.s3.GetObject", replace_context)
+        url = S3().presign(S3Storage("s3://b/k", client=client), expires_in=60)
+        assert self._expiry(url) == "60"
+
+    def test_a_presign_after_an_interrupted_one_keeps_its_own_expiry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Ctrl-C landing as the last handler has just been registered.
+        client = self._client()
+        register_last = client.meta.events.register_last
+
+        def interrupted(*args: Any, **kwargs: Any) -> None:
+            register_last(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(client.meta.events, "register_last", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                S3().presign(S3Storage("s3://b/k", client=client), expires_in=604800)
+        url = S3().presign(S3Storage("s3://b/k", client=client), expires_in=60)
+        assert self._expiry(url) == "60"
+
+    def test_the_handlers_of_an_ended_call_sign_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # botocore caches an event's handlers, and a thread filling that cache
+        # as they are unregistered can put them back (measured under load).
+        # Never unregistering them is that race, held open.
+        client = self._client()
+        with monkeypatch.context() as patch:
+            patch.setattr(client.meta.events, "unregister", lambda *_args, **_kwargs: None)
+            S3().presign(S3Storage("s3://b/k", client=client), expires_in=604800)
+        url = S3().presign(S3Storage("s3://b/k", client=client), expires_in=60)
+        assert self._expiry(url) == "60"
+
+
 class TestPresignEndpointRegion:
     """The URL names the client's own region, like ``aws s3 presign``.
 

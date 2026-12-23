@@ -510,7 +510,11 @@ its temp file was created with. In full:
   with `ENAMETOOLONG`, as `cp` therefore does on both tools);
 - an existing **regular** destination's permission bits are copied onto the temp
   file first: the atomic swap lands a new inode, so without that the file's mode
-  would silently become the temp file's;
+  would silently become the temp file's. Setuid, setgid and sticky are not
+  copied, as the new file may have another owner, and the bits are set on the
+  open descriptor (on Windows, on the path), so a link swapped in at the temp
+  name is not followed. Until then that temp file is `0o600`, so nobody can open
+  it while it is wider than the file it replaces;
 - `os.replace` commits, so a concurrent reader sees the whole old file or the
   whole new one, a **symlink** at the final path component is replaced rather
   than followed into its target, and a failed or truncated download leaves the

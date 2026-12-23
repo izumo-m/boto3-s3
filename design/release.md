@@ -108,17 +108,21 @@ say) would surface there only by burning a version tag. Verify up front:
    ```bash
    git switch main && git merge --no-ff develop
    ```
-3. Tag that merge commit and push — **this push is what publishes**. For a
-   joint release, publish the **library first and wait for its Actions run to
-   finish**: the CLI's install resolves `boto3-s3` from PyPI, so the dependency
-   must exist there before the CLI lands. The workflow enforces this — a CLI
-   release aborts before upload unless the target index already serves a
-   `boto3-s3` version satisfying the CLI's dependency range. (For the same
-   reason, a TestPyPI dry run of the CLI needs the library dry-published there
-   first.)
+3. Tag that merge commit, push `main` on its own, then push the tag — **the
+   tag push is what publishes**. GitHub has been seen not to start its
+   dependency graph job for a push that updates `main` together with other
+   refs; the graph, and the Dependabot alerts drawn from it, then keep
+   describing an older `uv.lock`. For a joint release, publish the **library
+   first and wait for its Actions run to finish**: the CLI's install resolves
+   `boto3-s3` from PyPI, so the dependency must exist there before the CLI
+   lands. The workflow enforces this — a CLI release aborts before upload
+   unless the target index already serves a `boto3-s3` version satisfying the
+   CLI's dependency range. (For the same reason, a TestPyPI dry run of the CLI
+   needs the library dry-published there first.)
    ```bash
    git tag boto3-s3-vX.Y.Z
-   git push origin main boto3-s3-vX.Y.Z
+   git push origin main
+   git push origin boto3-s3-vX.Y.Z
    # joint release: after the boto3-s3 run is green on the Actions tab
    git tag boto3-s3-cli-vA.B.C
    git push origin boto3-s3-cli-vA.B.C
