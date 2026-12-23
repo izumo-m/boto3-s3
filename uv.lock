@@ -82,7 +82,7 @@ crt = [
 
 [[package]]
 name = "boto3-s3"
-version = "0.14.0"
+version = "0.14.1"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
