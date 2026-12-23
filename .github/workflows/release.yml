@@ -2,6 +2,7 @@
 # The two workspace packages are versioned independently; the tag selects which.
 #   boto3-s3-v<version>      -> publishes the boto3-s3 library
 #   boto3-s3-cli-v<version>  -> publishes the boto3-s3-cli CLI
+# A tag's GitHub Release is created here too, once the upload has succeeded.
 # A manual run (workflow_dispatch) targets TestPyPI for a dry run; the
 # production index is reachable only through a tag push, which enforces the
 # tag <-> pyproject version check below.
@@ -45,6 +46,10 @@ jobs:
     environment: ${{ (github.event_name == 'workflow_dispatch' && inputs.repository) || 'pypi' }}
     permissions:
       id-token: write # required for Trusted Publishing
+    outputs:
+      package: ${{ steps.target.outputs.package }}
+      version: ${{ steps.target.outputs.version }}
+      notes: ${{ steps.notes.outputs.notes }}
     steps:
       - uses: actions/checkout@v7
 
@@ -98,6 +103,36 @@ jobs:
             echo "repository=$repository"
           } >> "$GITHUB_OUTPUT"
           echo "Publishing $package $proj_version to $repository"
+
+      # Read before anything uploads, so that a version without a changelog
+      # section stops here instead of going out without its notes.
+      - name: Read the release notes from the changelog (tag pushes only)
+        id: notes
+        if: github.event_name == 'push'
+        env:
+          PACKAGE: ${{ steps.target.outputs.package }}
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "$PACKAGE" in
+            boto3-s3) changelog="CHANGELOG.md" ;;
+            boto3-s3-cli) changelog="cli/CHANGELOG.md" ;;
+          esac
+          # The section's body: up to the next version or the links at the end.
+          notes="$(awk -v heading="## [$VERSION]" '
+            index($0, heading) == 1 { found = 1; next }
+            /^## \[/ || /^\[[^]]+\]: / { found = 0 }
+            found && (NF || started) { started = 1; print }
+          ' "$changelog")"
+          if [ -z "$notes" ]; then
+            echo "::error::$changelog has no notes for $VERSION"
+            exit 1
+          fi
+          {
+            echo "notes<<END_OF_RELEASE_NOTES"
+            echo "$notes"
+            echo "END_OF_RELEASE_NOTES"
+          } >> "$GITHUB_OUTPUT"
 
       # The CLI wheel depends on the boto3-s3 PyPI package: publishing it
       # before a satisfying library version is live yields an uninstallable
@@ -157,3 +192,29 @@ jobs:
       - name: Publish to TestPyPI
         if: steps.target.outputs.repository == 'testpypi'
         run: uv publish --trusted-publishing always --publish-url https://test.pypi.org/legacy/
+
+  # A job of its own, so that the publishing job gets no write access to the
+  # repository, and so that a failure here is rerun without publishing again.
+  github-release:
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # required to create the release
+    steps:
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          PACKAGE: ${{ needs.publish.outputs.package }}
+          VERSION: ${{ needs.publish.outputs.version }}
+          NOTES: ${{ needs.publish.outputs.notes }}
+        run: |
+          set -euo pipefail
+          # The library carries the repository's "Latest" badge, never the CLI.
+          latest=false
+          if [ "$PACKAGE" = "boto3-s3" ]; then latest=true; fi
+          gh release create "$TAG" --verify-tag --latest="$latest" \
+            --title "$PACKAGE $VERSION" --notes "$NOTES"

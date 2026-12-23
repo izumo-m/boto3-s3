@@ -127,15 +127,17 @@ say) would surface there only by burning a version tag. Verify up front:
    git tag boto3-s3-cli-vA.B.C
    git push origin boto3-s3-cli-vA.B.C
    ```
-4. Create the GitHub Release for each pushed tag, using the changelog section
-   released in step 1 as the notes. The library release carries the
-   repository's "Latest" badge; a CLI release never takes it:
+4. Confirm that the run of each pushed tag finished green and that its GitHub
+   Release is there. The workflow creates the release after the upload, with the
+   changelog section from step 1 as the notes; a version without such a section
+   stops the run before anything uploads. The library release carries the
+   repository's "Latest" badge; a CLI release never takes it. If only the
+   `github-release` job failed, the package is already published: rerun that
+   job alone.
    ```bash
-   gh release create boto3-s3-vX.Y.Z --verify-tag --latest \
-     --title "boto3-s3 X.Y.Z" --notes "<the [X.Y.Z] section of CHANGELOG.md>"
-   # CLI release: notes from cli/CHANGELOG.md
-   gh release create boto3-s3-cli-vA.B.C --verify-tag --latest=false \
-     --title "boto3-s3-cli A.B.C" --notes "<the [A.B.C] section of cli/CHANGELOG.md>"
+   gh run list --workflow release.yml --limit 2
+   gh release list --limit 2
+   gh run rerun <run-id> --failed   # only if github-release failed
    ```
 5. Bring `develop` back level with `main` so the two lines stay in sync:
    ```bash
